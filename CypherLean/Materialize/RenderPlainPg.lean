@@ -125,6 +125,7 @@ partial def renderFn (base depth : Nat) (name : String) (args : List Sql.Expr) :
   | "__pg_cast", [_, .lit (.string ty)], [a, _] => pure s!"CAST({a} AS {ty})"
   | "__pg_interval", [.lit (.string s)], _ => pure s!"INTERVAL '{s}'"
   | "__pg_real", [.lit (.string s)], _ => pure s
+  | "__pg_row", _, _ => pure s!"({argList})"
   | "__pg_count_star_filter", [_], [c] => pure s!"count(*) FILTER (WHERE {c})"
   | "__pg_win", .lit (.string fnName) :: .array parts :: .array ords :: .array dirs :: rest, _ => do
     let rParts ← parts.mapM (renderExpr base depth)

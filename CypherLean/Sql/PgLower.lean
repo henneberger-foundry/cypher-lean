@@ -139,6 +139,22 @@ private def dirTag (d : SortDir) (n : NullsOrder) : String :=
   let ns := if n == .first then " NULLS FIRST" else " NULLS LAST"
   ds ++ ns
 
+private partial def exprHasTopAgg : Expr → Bool
+  | .countStar => true
+  | .agg _ _ => true
+  | .fn name args =>
+    if name == "__pg_win" then false
+    else if name == "__pg_count_star_filter" || name.startsWith "__pg_filter_" ||
+            name.startsWith "__pg_distinct_" || name == "bool_or" || name == "bool_and" ||
+            name == "string_agg" || name == "array_agg" || name == "jsonb_agg" ||
+            name == "json_agg" || name == "bit_and" || name == "bit_or" then true
+    else args.any exprHasTopAgg
+  | .cmp _ a b | .arith _ a b | .and a b | .or a b | .strPred _ a b => exprHasTopAgg a || exprHasTopAgg b
+  | .not a | .isNull a | .isNotNull a | .size a | .abs a => exprHasTopAgg a
+  | .caseWhen arms d => exprHasTopAgg d || arms.any fun (c, v) => exprHasTopAgg c || exprHasTopAgg v
+  | .array xs => xs.any exprHasTopAgg
+  | .col _ _ _ | .lit _ | .exists _ | .sub _ => false
+
 private def isNotDistinctFromExpr (a b : Expr) : Expr :=
   .or (.and (.isNull a) (.isNull b))
       (.and (.isNotNull a) (.and (.isNotNull b) (.cmp .eq a b)))
@@ -305,7 +321,7 @@ private partial def lowerFromNode (ctx : LowerCtx) (accFroms : List From) (accSc
       -- Inline non-recursive CTE if `name` is in `ctx.ctes`
       match ctx.ctes.find? (fun p => p.1 == name) with
       | some (_, cteQ) =>
-        let lq ← lowerSelect ctx cteQ
+        let lq ← lowerSelect { ctx with outerScopes := [] } cteQ
         let cols := lq.outputNames
         pure (accFroms ++ [.item (.derived lq)], accScope ++ [{ alias := al, pos, cols }], accWhere)
       | none =>
@@ -313,7 +329,7 @@ private partial def lowerFromNode (ctx : LowerCtx) (accFroms : List From) (accSc
         pure (accFroms ++ [.item (.table name)], accScope ++ [{ alias := al, pos, cols }], accWhere)
   | .derived lateral q alias => do
     let pos := accScope.length
-    let subCtx := if lateral then { ctx with outerScopes := ctx.outerScopes ++ [accScope] } else ctx
+    let subCtx := if lateral then { ctx with outerScopes := ctx.outerScopes ++ [accScope] } else { ctx with outerScopes := [] }
     let lq ← lowerSelect subCtx q
     let cols := lq.outputNames
     let item := if lateral then Item.lateral lq else Item.derived lq
@@ -322,7 +338,7 @@ private partial def lowerFromNode (ctx : LowerCtx) (accFroms : List From) (accSc
     let pos := accScope.length
     let le ← lowerExpr ctx accScope arg
     let al := alias?.getD "unnest"
-    let cols := if colAliases.isEmpty then ["value"] else colAliases
+    let cols := if !colAliases.isEmpty then colAliases else match alias? with | some a => [a, "value"] | none => ["value"]
     pure (accFroms ++ [.item (.unnest le)], accScope ++ [{ alias := al, pos, cols }], accWhere)
   | .fnCall _ name args alias? colAliases => do
     let pos := accScope.length
@@ -436,9 +452,11 @@ private partial def lowerSelect (ctx : LowerCtx) : PgSelect → Except String Se
         let le ← lowerExpr ctx' scope expr
         let name := alias?.getD (exprDefaultAlias expr sqlItems.size)
         sqlItems := sqlItems.push (le, name)
-    -- GROUP BY
+    -- GROUP BY (use `some []` for implicit global aggregates like `SELECT count(*) FROM ...`)
     let sqlGrp : Option (List Expr) ←
-      if groupBy.isEmpty then pure none
+      if groupBy.isEmpty then
+        if sqlItems.any (fun p => exprHasTopAgg p.1) then pure (some [])
+        else pure none
       else do
         let mut gxs : Array Expr := #[]
         for g in groupBy do
@@ -471,7 +489,8 @@ private partial def lowerSelect (ctx : LowerCtx) : PgSelect → Except String Se
       let outNames := sqlItems.toList.map (·.2)
       let outerItems := outNames.map fun n => (Expr.col curLvl 0 n, n)
       let outerFilter := [Expr.cmp .eq (.col curLvl 0 "__don_rn") (.lit (.int 1))]
-      return Select.mk false outerItems [.item (.derived innerSel)] outerFilter none [] sqlOffset sqlLimit
+      let wrapItem := if curLvl > 0 then Item.lateral innerSel else Item.derived innerSel
+      return Select.mk false outerItems [.item wrapItem] outerFilter none [] sqlOffset sqlLimit
     -- ORDER BY (supports ordinals, projected aliases/columns, AND non-projected expressions!)
     let mut sqlOrd : Array (Nat × SortDir × NullsOrder) := #[]
     let mut extraOrdItems : Array (Expr × String) := #[]
@@ -514,7 +533,8 @@ private partial def lowerSelect (ctx : LowerCtx) : PgSelect → Except String Se
     | none, false =>
       let innerSel := Select.mk distinct (sqlItems.toList ++ extraOrdItems.toList) sqlFroms allFilter sqlGrp sqlOrd.toList sqlOffset sqlLimit
       let outerItems := realOutNames.map fun n => (Expr.col curLvl 0 n, n)
-      pure (Select.mk false outerItems [.item (.derived innerSel)] [] none [] 0 none)
+      let wrapItem := if curLvl > 0 then Item.lateral innerSel else Item.derived innerSel
+      pure (Select.mk false outerItems [.item wrapItem] [] none [] 0 none)
     | some hExpr, _ =>
       let lh ← lowerExpr ctx' scope hExpr
       let innerItems := sqlItems.toList ++ extraOrdItems.toList ++ [(lh, "__having")]
@@ -522,7 +542,8 @@ private partial def lowerSelect (ctx : LowerCtx) : PgSelect → Except String Se
       let outerItems := realOutNames.map fun n => (Expr.col curLvl 0 n, n)
       let outerFilter := [Expr.cmp .eq (.col curLvl 0 "__having") (.lit (.bool true))]
       let outerOrd := if extraOrdItems.isEmpty then sqlOrd.toList else []
-      pure (Select.mk distinct outerItems [.item (.derived innerSel)] outerFilter none outerOrd sqlOffset sqlLimit)
+      let wrapItem := if curLvl > 0 then Item.lateral innerSel else Item.derived innerSel
+      pure (Select.mk distinct outerItems [.item wrapItem] outerFilter none outerOrd sqlOffset sqlLimit)
   | .setOp .unionAll a b _ _ _ => do
     let la ← lowerSelect ctx a
     let lb ← lowerSelect ctx b

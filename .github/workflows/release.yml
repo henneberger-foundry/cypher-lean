@@ -1,0 +1,82 @@
+name: Release cypher-lean
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-amd64
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+          - os: macos-14
+            target: darwin-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install elan and pinned Lean toolchain
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
+          sh /tmp/elan-init.sh -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install "$(cat lean-toolchain)"
+
+      - name: Build cypher-lean and run tests
+        run: |
+          make build
+          make test
+          python3 tools/test_pg_lint.py
+
+      - name: Stage release binary
+        run: |
+          mkdir -p dist
+          cp .lake/build/bin/cypher-lean "dist/cypher-lean-${{ matrix.target }}"
+          chmod +x "dist/cypher-lean-${{ matrix.target }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cypher-lean-${{ matrix.target }}
+          path: dist/cypher-lean-${{ matrix.target }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        run: |
+          sha256sum cypher-lean-* > checksums.txt
+          cat checksums.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/* \
+            --title "cypher-lean $TAG" \
+            --notes "Formally verified PostgreSQL planner-gap SQL linter (\`--pg-lint\`) and query equivalence checker (\`--pg-equiv\`) in Lean 4 (zero \`sorry\`)." \
+            || gh release upload "$TAG" dist/* --clobber

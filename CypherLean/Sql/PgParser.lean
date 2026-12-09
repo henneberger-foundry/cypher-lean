@@ -656,6 +656,22 @@ private partial def parseFnCallTail (name : String) : PM PgExpr := do
     match over? with
     | some ov => pure (.fn "count_star" false [] filter? [] (some ov))
     | none => pure (.countStar filter?)
+  else if low == "substring" then
+    let first ← parseExpr
+    let mut args : List PgExpr := [first]
+    if ← eatKw "FROM" then
+      let pat ← parseExpr
+      args := args ++ [pat]
+      if ← eatKw "FOR" then
+        let len ← parseExpr
+        args := args ++ [len]
+    else
+      while (← eatSym ",") do
+        args := args ++ [← parseExpr]
+    expectSym ")"
+    let filter? ← parseOptFilter
+    let over? ← parseOptOver
+    pure (.fn low false args filter? [] over?)
   else
     let distinct ← eatKw "DISTINCT"
     let args ←
@@ -894,6 +910,13 @@ private partial def parseCoreSelect (ctes : List PgCte) (recursive : Bool) : PM 
   let having? ←
     if ← eatKw "HAVING" then some <$> parseExpr
     else pure none
+  -- Optional named WINDOW clause (`WINDOW w AS (...), ...`)
+  if ← eatKw "WINDOW" then
+    repeat do
+      let _ ← parseIdent
+      expectKw "AS"
+      skipBalancedParens
+      if !(← eatSym ",") then break
   let orderBy ←
     if ← eatKw "ORDER" then
       expectKw "BY"
@@ -901,8 +924,8 @@ private partial def parseCoreSelect (ctes : List PgCte) (recursive : Bool) : PM 
     else pure []
   let mut limit? : Option PgExpr := none
   let mut offset? : Option PgExpr := none
-  -- PostgreSQL allows LIMIT/OFFSET in either order
-  for _ in [0:2] do
+  -- PostgreSQL allows LIMIT/OFFSET/FETCH in any order
+  for _ in [0:3] do
     if ← eatKw "LIMIT" then
       if !(← eatKw "ALL") then
         limit? := some (← parseExpr)
@@ -910,9 +933,27 @@ private partial def parseCoreSelect (ctes : List PgCte) (recursive : Bool) : PM 
       offset? := some (← parseExpr)
       let _ ← eatKw "ROWS"
       let _ ← eatKw "ROW"
-  -- Optional FOR UPDATE / FOR SHARE
-  if ← eatKw "FOR" then
-    let _ ← advance
+    else if ← eatKw "FETCH" then
+      let _ ← eatKw "FIRST"
+      let _ ← eatKw "NEXT"
+      if !(← isKw "ROW") && !(← isKw "ROWS") then
+        limit? := some (← parseExpr)
+      else
+        limit? := some (.lit (.int 1))
+      let _ ← eatKw "ROWS"
+      let _ ← eatKw "ROW"
+      if ← eatKw "ONLY" then pure ()
+      else if ← eatKw "WITH" then
+        let _ ← eatKw "TIES"
+  -- Optional FOR [NO KEY] UPDATE / FOR [KEY] SHARE locking clauses (repeatable)
+  while (← eatKw "FOR") do
+    if ← eatKw "NO" then
+      expectKw "KEY"
+      expectKw "UPDATE"
+    else if ← eatKw "KEY" then
+      expectKw "SHARE"
+    else
+      let _ ← advance
     if ← eatKw "OF" then
       let _ ← parseIdent
       while (← eatSym ",") do let _ ← parseIdent
@@ -964,11 +1005,38 @@ private partial def parseSelect : PM PgSelect := do
       else pure []
     let mut limit? : Option PgExpr := none
     let mut offset? : Option PgExpr := none
-    for _ in [0:2] do
+    for _ in [0:3] do
       if ← eatKw "LIMIT" then
         if !(← eatKw "ALL") then limit? := some (← parseExpr)
       else if ← eatKw "OFFSET" then
         offset? := some (← parseExpr)
+        let _ ← eatKw "ROWS"
+        let _ ← eatKw "ROW"
+      else if ← eatKw "FETCH" then
+        let _ ← eatKw "FIRST"
+        let _ ← eatKw "NEXT"
+        if !(← isKw "ROW") && !(← isKw "ROWS") then
+          limit? := some (← parseExpr)
+        else
+          limit? := some (.lit (.int 1))
+        let _ ← eatKw "ROWS"
+        let _ ← eatKw "ROW"
+        if ← eatKw "ONLY" then pure ()
+        else if ← eatKw "WITH" then
+          let _ ← eatKw "TIES"
+    while (← eatKw "FOR") do
+      if ← eatKw "NO" then
+        expectKw "KEY"
+        expectKw "UPDATE"
+      else if ← eatKw "KEY" then
+        expectKw "SHARE"
+      else
+        let _ ← advance
+      if ← eatKw "OF" then
+        let _ ← parseIdent
+        while (← eatSym ",") do let _ ← parseIdent
+      let _ ← eatKw "NOWAIT"
+      if ← eatKw "SKIP" then let _ ← eatKw "LOCKED"
     pure (.setOp op a b orderBy limit? offset?)
   | other => pure other
 end

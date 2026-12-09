@@ -14,7 +14,9 @@ import CypherLean.Materialize.StreamStateOpt
 import CypherLean.Materialize.StreamStatOpt
 import CypherLean.Materialize.StreamWorkloadOpt
 import CypherLean.Materialize.StreamWindowAndAntiOpt
+import Lean.Data.Json
 import CypherLean.Optimize.QueryEquiv
+import CypherLean.Optimize.PgLint
 import CypherLean.Sql.PgLower
 import CypherLean.Materialize.RenderPlainPg
 import CypherLean.StreamSql
@@ -331,8 +333,38 @@ private def fixtureRequest (input : String) : Except String String := do
     ("dst", toWire e.dst), ("properties", props e.props)]
   return SExpr.encode (WireValue.mkObj [("nodes", toWire nodes), ("edges", toWire edges)])
 
+private partial def jsonToWire : Lean.Json → WireValue
+  | .null => .null
+  | .bool b => .bool b
+  | .num n => .num ⟨n.mantissa, n.exponent⟩
+  | .str s => .str s
+  | .arr xs => .arr (xs.map jsonToWire)
+  | .obj kvs => WireValue.mkObj (kvs.fold (fun acc k v => (k, jsonToWire v) :: acc) [])
+
+private partial def wireToJson : WireValue → Lean.Json
+  | .null => .null
+  | .bool b => .bool b
+  | .num n => .num ⟨n.mantissa, n.exponent⟩
+  | .str s => .str s
+  | .arr xs => .arr (xs.map wireToJson)
+  | .obj kvs => Lean.Json.mkObj (kvs.map fun (k, v) => (k, wireToJson v))
+
+private def decodeWireAuto (input : String) : Except String (WireValue × Bool) :=
+  let trimmed := input.trimLeft
+  if trimmed.startsWith "{" || trimmed.startsWith "[" then
+    match Lean.Json.parse input with
+    | .ok j => .ok (jsonToWire j, true)
+    | .error e => .error s!"json parse error: {e}"
+  else
+    match SExpr.decode input with
+    | .ok w => .ok (w, false)
+    | .error e => .error e
+
+private def encodeWireAuto (isJson : Bool) (v : WireValue) : String :=
+  if isJson then (wireToJson v).compress else SExpr.encode v
+
 private def pgOptRequest (input : String) : Except String String := do
-  let wv ← SExpr.decode input
+  let (wv, isJson) ← decodeWireAuto input
   let m : Mapping ← fromWire? (← wv.getObjVal? "mapping")
   let statistics ← match Wire.opt wv "statistics" with
     | some value => (fromWire? value : Except String Statistics).mapError (s!"statistics: {·}")
@@ -361,10 +393,72 @@ private def pgOptRequest (input : String) : Except String String := do
         ("sql", .str sql),
         ("error", .str e)
       ])
-  pure (SExpr.encode (WireValue.mkObj [("results", .arr results.toArray)]))
+  pure (encodeWireAuto isJson (WireValue.mkObj [("results", .arr results.toArray)]))
+
+private def pgLintRequest (input : String) : Except String String := do
+  let (wv, isJson) ← decodeWireAuto input
+  let m : Mapping ← fromWire? (← wv.getObjVal? "mapping")
+  let targetStr := (wv.getObjValAs? String "target").toOption.getD "pg16"
+  let target ← match Sql.PgTarget.ofString? targetStr with
+    | some t => pure t
+    | none => throw s!"unknown PostgreSQL target '{targetStr}' (expected pg15|pg16|pg17)"
+  let disabledPasses := (wv.getObjValAs? (List String) "disabledPasses").toOption.getD []
+  let queriesVal ← wv.getObjVal? "queries"
+  let queryItems ← queriesVal.getArr?
+  let results ← queryItems.toList.mapM fun item => do
+    let (name, sql) ← match item with
+      | .str s => pure ("", s)
+      | .obj _ =>
+        let nm := (item.getObjValAs? String "name").toOption.getD ""
+        let sq ← item.getObjValAs? String "sql"
+        pure (nm, sq)
+      | _ => throw "each entry in 'queries' must be a SQL string or {name, sql} object"
+    match Sql.PgLower.parseAndLowerPg m sql with
+    | .ok q =>
+      let (opt, findings) := Sql.pgLintRun target disabledPasses m q
+      if findings.isEmpty then
+        pure (WireValue.mkObj [
+          ("name", .str name),
+          ("status", .str "optimal"),
+          ("findings", .arr #[])
+        ])
+      else
+        match CypherLean.Materialize.PlainPg.render opt with
+        | .ok rendered =>
+          let findingWires := findings.map fun f =>
+            WireValue.mkObj [
+              ("passId", .str f.passId),
+              ("category", .str f.category),
+              ("title", .str f.title),
+              ("reason", .str f.reason)
+            ]
+          pure (WireValue.mkObj [
+            ("name", .str name),
+            ("status", .str "suboptimal"),
+            ("findings", .arr findingWires.toArray),
+            ("suggestedSql", .str rendered)
+          ])
+        | .error e =>
+          pure (WireValue.mkObj [
+            ("name", .str name),
+            ("status", .str "unsupported"),
+            ("findings", .arr #[]),
+            ("error", .str ("render: " ++ e))
+          ])
+    | .error e =>
+      pure (WireValue.mkObj [
+        ("name", .str name),
+        ("status", .str "unsupported"),
+        ("findings", .arr #[]),
+        ("error", .str e)
+      ])
+  pure (encodeWireAuto isJson (WireValue.mkObj [
+    ("target", .str target.toString),
+    ("results", .arr results.toArray)
+  ]))
 
 private def pgEquivRequest (input : String) : Except String String := do
-  let wv ← SExpr.decode input
+  let (wv, isJson) ← decodeWireAuto input
   let m : Mapping ← fromWire? (← wv.getObjVal? "mapping")
   let pairsArr ← wv.getObjVal? "pairs"
   let results ← (WireValue.decodeList (fun p => do
@@ -399,7 +493,7 @@ private def pgEquivRequest (input : String) : Except String String := do
         ("provedEqual", .bool false),
         ("error", .str ("after: " ++ e))
       ]))) pairsArr
-  pure (SExpr.encode (WireValue.mkObj [("results", .arr results.toArray)]))
+  pure (encodeWireAuto isJson (WireValue.mkObj [("results", .arr results.toArray)]))
 
 private def flinkSkewPlanRequest (input : String) : Except String String := do
   let wv ← SExpr.decode input
@@ -608,7 +702,7 @@ private def runUnifiedCli (srcName dstName : String) (mappingText? : Option Stri
     | some d => Unified.renderUnifiedBatchSql d m plan
     | none => throw s!"unknown unified target '{other}' (expected plan|cypher|flink|spark-streaming|postgres|duckdb|trino|spark|clickhouse|mysql|sqlite)"
 
-private def usage := "usage: cypher-lean MAPPING.sexp [--lang cypher|gremlin|sparql] [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse] [--no-fold] [--params SEXP] [--statistics STATS.sexp] [--skew-rewrite] < query\n       cypher-lean --compile-request < request.sexp\n       cypher-lean --pg-opt < workload.sexp\n       cypher-lean --pg-equiv < pairs.sexp\n       cypher-lean --flink-skew-plan < plan.sexp\n       cypher-lean --stream-sql <flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite> <flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite> < query.sql\n       cypher-lean --unified <cypher|gremlin|sparql|flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite> <plan|cypher|flink|spark-streaming|postgres|duckdb|trino|spark|clickhouse|mysql|sqlite> [MAPPING.sexp] < query"
+private def usage := "usage: cypher-lean MAPPING.sexp [--lang cypher|gremlin|sparql] [--emit ast|explain|graph|ir|sql] [--dialect postgres|duckdb|trino|mysql|sqlite|spark|clickhouse] [--no-fold] [--params SEXP] [--statistics STATS.sexp] [--skew-rewrite] < query\n       cypher-lean --compile-request < request.sexp\n       cypher-lean --pg-opt < workload.sexp|workload.json\n       cypher-lean --pg-lint < lint.json|lint.sexp\n       cypher-lean --pg-equiv < pairs.sexp|pairs.json\n       cypher-lean --flink-skew-plan < plan.sexp\n       cypher-lean --stream-sql <flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite> <flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite> < query.sql\n       cypher-lean --unified <cypher|gremlin|sparql|flink|spark|spark-streaming|postgres|duckdb|trino|clickhouse|mysql|sqlite> <plan|cypher|flink|spark-streaming|postgres|duckdb|trino|spark|clickhouse|mysql|sqlite> [MAPPING.sexp] < query"
 
 private def report (r : Except String String) : IO UInt32 := do
   match r with
@@ -623,6 +717,7 @@ def main (args : List String) : IO UInt32 := do
     | ["--validate-request"] => report (validateRequest (← readInput))
     | ["--compile-request"] => report (compileRequest (← readInput))
     | ["--pg-opt"] => report (pgOptRequest (← readInput))
+    | ["--pg-lint"] => report (pgLintRequest (← readInput))
     | ["--pg-equiv"] => report (pgEquivRequest (← readInput))
     | ["--flink-skew-plan"] => report (flinkSkewPlanRequest (← readInput))
     | ["--stream-sql", srcName, dstName] =>
