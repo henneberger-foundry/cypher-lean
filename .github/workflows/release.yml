@@ -24,8 +24,6 @@ jobs:
             target: linux-amd64
           - os: ubuntu-24.04-arm
             target: linux-arm64
-          - os: macos-latest
-            target: darwin-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -65,9 +63,10 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA-256 checksums
+      - name: Compress and generate SHA-256 checksums
         working-directory: dist
         run: |
+          gzip -k -f cypher-lean-*
           sha256sum cypher-lean-* > checksums.txt
           cat checksums.txt
 
@@ -76,7 +75,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          gh release create "$TAG" dist/* \
+          gh release create "$TAG" dist/*.gz dist/checksums.txt \
             --title "cypher-lean $TAG" \
             --notes "Formally verified PostgreSQL planner-gap SQL linter (\`--pg-lint\`) and query equivalence checker (\`--pg-equiv\`) in Lean 4 (zero \`sorry\`)." \
-            || gh release upload "$TAG" dist/* --clobber
+            || gh release upload "$TAG" dist/*.gz dist/checksums.txt --clobber

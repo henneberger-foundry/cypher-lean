@@ -403,6 +403,8 @@ private def pgLintRequest (input : String) : Except String String := do
     | some t => pure t
     | none => throw s!"unknown PostgreSQL target '{targetStr}' (expected pg15|pg16|pg17)"
   let disabledPasses := (wv.getObjValAs? (List String) "disabledPasses").toOption.getD []
+  let candidateKeys : List Sql.CandidateKey :=
+    (wv.getObjValAs? (List Sql.CandidateKey) "candidateKeys").toOption.getD []
   let queriesVal ← wv.getObjVal? "queries"
   let queryItems ← queriesVal.getArr?
   let results ← queryItems.toList.mapM fun item => do
@@ -415,7 +417,7 @@ private def pgLintRequest (input : String) : Except String String := do
       | _ => throw "each entry in 'queries' must be a SQL string or {name, sql} object"
     match Sql.PgLower.parseAndLowerPg m sql with
     | .ok q =>
-      let (opt, findings) := Sql.pgLintRun target disabledPasses m q
+      let (opt, findings) := Sql.pgLintRun target disabledPasses m candidateKeys q
       if findings.isEmpty then
         pure (WireValue.mkObj [
           ("name", .str name),

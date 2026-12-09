@@ -51,10 +51,16 @@ MAPPING = {
 }
 
 
-def run_lint(queries: list[dict], target: str = "pg16", disabled: list[str] | None = None) -> dict:
+def run_lint(
+    queries: list[dict],
+    target: str = "pg16",
+    disabled: list[str] | None = None,
+    candidate_keys: list[dict] | None = None,
+) -> dict:
     payload = {
         "target": target,
         "mapping": MAPPING,
+        "candidateKeys": candidate_keys or [],
         "disabledPasses": disabled or [],
         "queries": queries,
     }
@@ -157,7 +163,43 @@ def main() -> int:
     )
     assert res_dis["results"][0]["status"] == "optimal", f"Expected optimal when disabled: {res_dis}"
 
-    print(f"All {len(optimal_cases) + len(gap_cases) + 3} pg-lint regression checks passed!")
+    # 5. CandidateKeys (UNIQUE NOT NULL and UNIQUE NULLS NOT DISTINCT)
+    ck = [
+        {"table": "customer", "cols": ["name"], "nullsNotDistinct": False},
+        {"table": "orders", "cols": ["total"], "nullsNotDistinct": True},
+    ]
+    res_ck = run_lint(
+        [
+            {"name": "distinct_on_unique_not_null", "sql": "SELECT DISTINCT name FROM customer"},
+            {"name": "groupby_on_unique_not_null", "sql": "SELECT name FROM customer GROUP BY name"},
+            {"name": "self_join_on_unique_not_null", "sql": "SELECT a.id, b.name FROM customer a JOIN customer b ON a.name = b.name"},
+            {"name": "distinct_on_nulls_not_distinct", "sql": "SELECT DISTINCT total FROM orders"},
+        ],
+        candidate_keys=ck,
+    )
+    expected_ck = [
+        "join.redundant-distinct",
+        "agg.groupby-elim",
+        "join.elim-self",
+        "join.redundant-distinct",
+    ]
+    for r, exp in zip(res_ck["results"], expected_ck):
+        assert r["status"] == "suboptimal", f"Expected suboptimal for {r['name']}, got {r}"
+        fired = [f["passId"] for f in r["findings"]]
+        assert exp in fired, f"Expected {exp} in {fired} for {r['name']}"
+
+    # 6. Post-cleanup folds CASE WHEN TRUE and drops AND TRUE after expr.not-null-fold
+    res_clean = run_lint(
+        [
+            {"name": "coalesce_not_null", "sql": "SELECT COALESCE(name, '') AS n FROM customer WHERE id = $1 AND name IS NOT NULL"},
+        ]
+    )
+    r0 = res_clean["results"][0]
+    assert r0["status"] == "suboptimal", f"Expected suboptimal, got {r0}"
+    assert "CASE WHEN TRUE" not in r0["suggestedSql"], f"Cleanup did not fold CASE WHEN TRUE: {r0['suggestedSql']}"
+    assert "AND TRUE" not in r0["suggestedSql"], f"Cleanup did not drop AND TRUE: {r0['suggestedSql']}"
+
+    print(f"All {len(optimal_cases) + len(gap_cases) + 8} pg-lint regression checks passed!")
     return 0
 
 

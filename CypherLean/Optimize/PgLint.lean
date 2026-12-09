@@ -1,6 +1,7 @@
 import CypherLean.Optimize.Pipeline
 import CypherLean.Optimize.QueryEquiv
 import CypherLean.Optimize.DateAndGcRewrite
+import CypherLean.Optimize.CandidateKeys
 import CypherLean.Materialize.RenderPlainPg
 
 /-!
@@ -10,19 +11,21 @@ Runs **only** verified optimization passes that the target PostgreSQL planner
 (`pg15` / `pg16`, or `pg17`) does **not** perform automatically, as audited against
 PostgreSQL's planner source (`docs/optimization-catalog/research/postgres.json`).
 
-Passes that PostgreSQL 16 already performs (constant folding, boolean simplification,
-view/CTE flattening, `LEFT JOIN` elimination on unique keys, `EXISTS`/`IN` semi-join
-pull-up, `OUTER -> INNER` reduction, `GROUP BY` PK functional-dependency reduction,
-`ORDER BY` pathkey elimination, `ROW_NUMBER() <= N` WindowAgg run conditions, DP join
-ordering) are **deliberately excluded** so that `cypher-lean --pg-lint` never rejects
-idiomatic SQL that PostgreSQL optimizes natively.
+Supports full schema constraints:
+- Table columns and `NOT NULL` constraints (`Mapping.tables`),
+- Primary keys (`Mapping.nodes`) and `NOT NULL` foreign keys (`Mapping.edges`),
+- Additional `UNIQUE NOT NULL` / `UNIQUE NULLS NOT DISTINCT` / non-partial `CREATE UNIQUE INDEX`
+  candidate keys (`List CandidateKey`).
+
+When a PG-gap pass fires, `pgLintCleanup` (`constFold` + `caseSimplify` + `boolAlgebraSimplify`
++ `optimizeSql`) tidies the rewritten query (e.g., folding `CASE WHEN TRUE THEN x ELSE y END`
+and dropping `AND TRUE` conjuncts left behind by `notNullFold`) without ever triggering on
+queries that had no PG-gap findings.
 
 Main theorems (zero `sorry`):
-- `runExactLintPasses_sound`: every exact PG-gap pass preserves `evalQuery db` row-for-row.
-- `pgLintExact_sound`: exact `evalQuery db` preservation for the exact PG-gap pipeline.
-- `pgLint_outputNames`: output column names are preserved identically.
-- `pgLint_observes`: the complete PG-gap pipeline (including top-level `joinElimTop`,
-  `eagerAggTop`, and `unionTopK`) preserves observable query results (`Observes`).
+- `pgLintCleanup_sound`, `pgLintCleanup_outputNames`
+- `pgLintExact_sound`, `pgLintExact_outputNames`
+- `pgLintRun_outputNames`, `pgLintRun_observes`
 -/
 
 namespace CypherLean.Sql
@@ -30,6 +33,13 @@ namespace CypherLean.Sql
 open CypherLean
 
 set_option linter.unusedSectionVars false
+
+instance : FromWire CandidateKey where
+  fromWire? j := do
+    let table ← j.getObjValAs? String "table"
+    let cols ← j.getObjValAs? (List String) "cols"
+    let nullsNotDistinct := (j.getObjValAs? Bool "nullsNotDistinct").toOption.getD false
+    pure { table, cols, nullsNotDistinct }
 
 /-- Target PostgreSQL major version for planner-gap filtering. -/
 inductive PgTarget where
@@ -64,7 +74,7 @@ structure PgLintPass where
   category : String
   title : String
   reason : String
-  /-- Minimum PG version that *fixed* this gap (if any); skipped when target ≥ fixedIn. -/
+  /-- True when PostgreSQL 17 natively implements this optimization (skipped on `pg17`). -/
   fixedInPg17 : Bool := false
   apply : Mapping → Query → Query
 
@@ -72,8 +82,9 @@ structure PgLintPass where
 def PgLintPass.isActive (target : PgTarget) (disabled : List String) (p : PgLintPass) : Bool :=
   !(disabled.contains p.id) && !(target == .pg17 && p.fixedInPg17)
 
-/-- Exact `evalQuery`-preserving optimization passes that PostgreSQL 16 does not support. -/
-def pgExactGapPasses : List PgLintPass :=
+/-- Exact `evalQuery`-preserving optimization passes that PostgreSQL 16 does not support,
+using both PK/FK constraints from `Mapping` and additional `UNIQUE` candidate keys `extra`. -/
+def pgExactGapPasses (extra : List CandidateKey := []) : List PgLintPass :=
   [ { id := "subq.scalar-decorrelate"
     , category := "subquery"
     , title := "Correlated scalar aggregate subquery"
@@ -111,20 +122,20 @@ def pgExactGapPasses : List PgLintPass :=
     , apply := fun m q => joinElimCount m (joinElim m q) }
   , { id := "join.elim-self"
     , category := "join"
-    , title := "Redundant primary-key self-join"
-    , reason := "PostgreSQL 16 does not eliminate redundant primary-key self-joins (added in PG 17). Merge the duplicate table scan into one."
+    , title := "Redundant PK / UNIQUE self-join"
+    , reason := "PostgreSQL 16 does not eliminate redundant primary-key or UNIQUE NOT NULL self-joins (added in PG 17). Merge the duplicate table scan into one."
     , fixedInPg17 := true
-    , apply := fun m q => selfJoinElim m q }
+    , apply := fun m q => selfJoinElimCandidateKeys m extra q }
   , { id := "join.redundant-distinct"
     , category := "join"
     , title := "Redundant SELECT DISTINCT"
-    , reason := "PostgreSQL 16 does not drop SELECT DISTINCT when output rows are already unique by primary key or GROUP BY, causing unnecessary Sort/HashAggregate work."
-    , apply := fun m q => constTableDistinctElim m (unionDistinctElim m (distinctElim m q)) }
+    , reason := "PostgreSQL 16 does not drop SELECT DISTINCT when output rows are already unique by primary key, UNIQUE constraint, or GROUP BY, causing unnecessary Sort/HashAggregate work."
+    , apply := fun m q => constTableDistinctElim m (unionDistinctElim m (distinctElimCandidateKeys m extra q)) }
   , { id := "agg.groupby-elim"
     , category := "aggregate"
-    , title := "Redundant GROUP BY on primary key"
-    , reason := "PostgreSQL 16 does not eliminate GROUP BY when grouping on a single table's primary key with no/singleton aggregates."
-    , apply := fun m q => groupByElim m q }
+    , title := "Redundant GROUP BY on PK / UNIQUE key"
+    , reason := "PostgreSQL 16 does not eliminate GROUP BY when grouping on a single table's primary key or UNIQUE constraint with no/singleton aggregates."
+    , apply := fun m q => groupByElimCandidateKeys m extra q }
   , { id := "agg.const-keys"
     , category := "aggregate"
     , title := "Constant expression in GROUP BY"
@@ -189,10 +200,15 @@ def runLintPasses (target : PgTarget) (disabled : List String) (m : Mapping) :
     | some f => (qFinal, f :: rest)
     | none => (qFinal, rest)
 
+/-- Post-cleanup pass run **only** after at least one PG-gap finding has fired, so
+suggested rewrites fold `CASE WHEN TRUE THEN x ELSE y END -> x` and drop `AND TRUE`. -/
+def pgLintCleanup (q : Query) : Query :=
+  optimizeSql (boolAlgebraSimplify (caseSimplify (constFold q)))
+
 /-- Run all exact `evalQuery`-preserving PG-gap passes. -/
-def pgLintExact (target : PgTarget) (disabled : List String) (m : Mapping) (q : Query) :
-    Query × List PgLintFinding :=
-  runLintPasses target disabled m pgExactGapPasses q
+def pgLintExact (target : PgTarget) (disabled : List String) (m : Mapping)
+    (extra : List CandidateKey := []) (q : Query) : Query × List PgLintFinding :=
+  runLintPasses target disabled m (pgExactGapPasses extra) q
 
 /-- Top-level observable-preserving PG-gap passes (`joinElimTop`, `eagerAggTop`, `unionTopK`). -/
 def pgTopJoinElimPass : PgLintPass :=
@@ -217,17 +233,30 @@ def pgTopUnionTopKPass : PgLintPass :=
   , apply := fun _ q => unionTopK q }
 
 /-- Complete PostgreSQL planner-gap lint pipeline: exact passes followed by top-level
-observable-preserving passes (`joinElimTop`, `eagerAggTop`, `unionTopK`). -/
-def pgLintRun (target : PgTarget) (disabled : List String) (m : Mapping) (q : Query) :
-    Query × List PgLintFinding :=
-  let (q1, f1) := pgLintExact target disabled m q
+observable-preserving passes (`joinElimTop`, `eagerAggTop`, `unionTopK`). When any
+PG-gap pass fires, `pgLintCleanup` simplifies the suggested rewrite for readability. -/
+def pgLintRun (target : PgTarget) (disabled : List String) (m : Mapping)
+    (extra : List CandidateKey := []) (q : Query) : Query × List PgLintFinding :=
+  let (q1, f1) := pgLintExact target disabled m extra q
   let (q2, f2?) := applyLintPass target disabled m pgTopJoinElimPass q1
   let (q3, f3?) := applyLintPass target disabled m pgTopEagerAggPass q2
   let (q4, f4?) := applyLintPass target disabled m pgTopUnionTopKPass q3
-  let extra := [f2?, f3?, f4?].filterMap id
-  (q4, f1 ++ extra)
+  let allFindings := f1 ++ [f2?, f3?, f4?].filterMap id
+  if allFindings.isEmpty then (q4, [])
+  else (pgLintCleanup q4, allFindings)
 
 /-! ## Formal Soundness & Output-Name Preservation Proofs (Zero `sorry`) -/
+
+theorem pgLintCleanup_outputNames (q : Query) :
+    (pgLintCleanup q).outputNames = q.outputNames := by
+  unfold pgLintCleanup
+  rw [optimizeSql_outputNames, boolAlgebraSimplify_outputNames, caseSimplify_outputNames,
+    constFold_outputNames]
+
+theorem pgLintCleanup_sound {α : Type} [Scalar α] [DecidableEq α] (db : Tables α) (q : Query) :
+    evalQuery db (pgLintCleanup q) = evalQuery db q := by
+  unfold pgLintCleanup
+  rw [optimization_correct, boolAlgebraSimplify_sound, caseSimplify_sound, constFold_sound]
 
 private theorem applyLintPass_outputNames (target : PgTarget) (disabled : List String) (m : Mapping)
     (p : PgLintPass) (q : Query)
@@ -284,8 +313,9 @@ private theorem runLintPasses_eval {α : Type} [Scalar α] [DecidableEq α]
     cases (applyLintPass target disabled m p q).2 <;> exact h2.trans h1
 
 /-- **`pgLintExact_outputNames`**: every exact PG-gap lint pass preserves output column names. -/
-theorem pgLintExact_outputNames (target : PgTarget) (disabled : List String) (m : Mapping) (q : Query) :
-    (pgLintExact target disabled m q).1.outputNames = q.outputNames := by
+theorem pgLintExact_outputNames (target : PgTarget) (disabled : List String) (m : Mapping)
+    (extra : List CandidateKey := []) (q : Query) :
+    (pgLintExact target disabled m extra q).1.outputNames = q.outputNames := by
   apply runLintPasses_outputNames
   intro p hp q0
   simp only [pgExactGapPasses, List.mem_cons, List.not_mem_nil, or_false] at hp
@@ -297,9 +327,9 @@ theorem pgLintExact_outputNames (target : PgTarget) (disabled : List String) (m 
   · exact unnestCorrelateDecorrelate_outputNames q0
   · exact delimElim_outputNames m q0
   · rw [joinElimCount_outputNames, joinElim_outputNames]
-  · exact selfJoinElim_outputNames m q0
-  · rw [constTableDistinctElim_outputNames, unionDistinctElim_outputNames, distinctElim_outputNames]
-  · exact groupByElim_outputNames m q0
+  · exact selfJoinElimCandidateKeys_outputNames m extra q0
+  · rw [constTableDistinctElim_outputNames, unionDistinctElim_outputNames, distinctElimCandidateKeys_outputNames]
+  · exact groupByElimCandidateKeys_outputNames m extra q0
   · exact dropConstGroupByKeys_outputNames q0
   · exact aggScalarMerge_outputNames q0
   · exact aggPullup_outputNames m q0
@@ -314,9 +344,10 @@ theorem pgLintExact_outputNames (target : PgTarget) (disabled : List String) (m 
 theorem pgLintExact_sound {α : Type} [Scalar α] [DecidableEq α]
     (hDate : DateExtractLaws α) (hMax : MaxOrderLaws α)
     (target : PgTarget) (disabled : List String)
-    (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db)
-    (hnn : NotNullDb m db) (q : Query) :
-    evalQuery db (pgLintExact target disabled m q).1 = evalQuery db q := by
+    (m : Mapping) (extra : List CandidateKey) (db : Tables α)
+    (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hnn : NotNullDb m db) (hck : ValidCandidateKeys m extra db) (q : Query) :
+    evalQuery db (pgLintExact target disabled m extra q).1 = evalQuery db q := by
   apply runLintPasses_eval
   intro p hp q0
   simp only [pgExactGapPasses, List.mem_cons, List.not_mem_nil, or_false] at hp
@@ -328,9 +359,9 @@ theorem pgLintExact_sound {α : Type} [Scalar α] [DecidableEq α]
   · exact unnestCorrelateDecorrelate_sound db q0
   · exact delimElim_sound m db hv q0
   · rw [joinElimCount_sound hv href, joinElim_sound hv href]
-  · exact selfJoinElim_sound hv q0
-  · rw [constTableDistinctElim_sound m db hv, unionDistinctElim_sound hv, distinctElim_sound hv]
-  · exact groupByElim_sound hv q0
+  · exact selfJoinElimCandidateKeys_sound hv hnn hck q0
+  · rw [constTableDistinctElim_sound m db hv, unionDistinctElim_sound hv, distinctElimCandidateKeys_sound hv hnn hck]
+  · exact groupByElimCandidateKeys_sound hv hnn hck q0
   · exact dropConstGroupByKeys_sound db q0
   · exact aggScalarMerge_sound db q0
   · exact aggPullup_sound m db hv q0
@@ -341,14 +372,21 @@ theorem pgLintExact_sound {α : Type} [Scalar α] [DecidableEq α]
   · exact recPushdown_sound db q0
 
 /-- **`pgLintRun_outputNames`**: the full PG-gap lint pipeline preserves output column names. -/
-theorem pgLintRun_outputNames (target : PgTarget) (disabled : List String) (m : Mapping) (q : Query) :
-    (pgLintRun target disabled m q).1.outputNames = q.outputNames := by
+theorem pgLintRun_outputNames (target : PgTarget) (disabled : List String) (m : Mapping)
+    (extra : List CandidateKey := []) (q : Query) :
+    (pgLintRun target disabled m extra q).1.outputNames = q.outputNames := by
   unfold pgLintRun
   dsimp only
-  rw [applyLintPass_outputNames target disabled m pgTopUnionTopKPass _ (fun q0 => unionTopK_outputNames q0),
-    applyLintPass_outputNames target disabled m pgTopEagerAggPass _ (fun q0 => eagerAggTop_outputNames m q0),
-    applyLintPass_outputNames target disabled m pgTopJoinElimPass _ (fun q0 => joinElimTop_outputNames m q0),
-    pgLintExact_outputNames]
+  split
+  · rw [applyLintPass_outputNames target disabled m pgTopUnionTopKPass _ (fun q0 => unionTopK_outputNames q0),
+      applyLintPass_outputNames target disabled m pgTopEagerAggPass _ (fun q0 => eagerAggTop_outputNames m q0),
+      applyLintPass_outputNames target disabled m pgTopJoinElimPass _ (fun q0 => joinElimTop_outputNames m q0),
+      pgLintExact_outputNames target disabled m extra q]
+  · rw [pgLintCleanup_outputNames,
+      applyLintPass_outputNames target disabled m pgTopUnionTopKPass _ (fun q0 => unionTopK_outputNames q0),
+      applyLintPass_outputNames target disabled m pgTopEagerAggPass _ (fun q0 => eagerAggTop_outputNames m q0),
+      applyLintPass_outputNames target disabled m pgTopJoinElimPass _ (fun q0 => joinElimTop_outputNames m q0),
+      pgLintExact_outputNames target disabled m extra q]
 
 private theorem applyLintPass_preRows {α : Type} [Scalar α] [DecidableEq α]
     (target : PgTarget) (disabled : List String) (m : Mapping) (db : Tables α)
@@ -417,26 +455,31 @@ private theorem applyTopUnion_observes {α : Type} [Scalar α] [DecidableEq α]
 
 /-- **`pgLintRun_observes`**: for any query `q`, the rewritten query returned by
 `pgLintRun` has the same observable results (`Observes`) as `q` on every valid
-database satisfying primary-key uniqueness, referential integrity, and `NOT NULL`
-constraints. -/
+database satisfying primary-key uniqueness, referential integrity, `NOT NULL`,
+and declared `UNIQUE` candidate-key constraints. -/
 theorem pgLintRun_observes {α : Type} [Scalar α] [DecidableEq α]
     (hl : Scalar.OrderLaws α) (hDate : DateExtractLaws α) (hMax : MaxOrderLaws α)
     (target : PgTarget) (disabled : List String)
-    (m : Mapping) (db : Tables α) (hv : ValidDb m db) (href : RefIntegrity m db)
-    (hnn : NotNullDb m db) (q : Query) :
-    let q1 := (pgLintExact target disabled m q).1
+    (m : Mapping) (extra : List CandidateKey) (db : Tables α)
+    (hv : ValidDb m db) (href : RefIntegrity m db)
+    (hnn : NotNullDb m db) (hck : ValidCandidateKeys m extra db) (q : Query) :
+    let q1 := (pgLintExact target disabled m extra q).1
     let q2 := (applyLintPass target disabled m pgTopJoinElimPass q1).1
     let q3 := (applyLintPass target disabled m pgTopEagerAggPass q2).1
-    Observes q3 (evalQuery db (pgLintRun target disabled m q).1) (evalQuery db q3) ∧
+    Observes q3 (evalQuery db (pgLintRun target disabled m extra q).1) (evalQuery db q3) ∧
     Observes q1 (evalQuery db q3) (evalQuery db q) := by
   dsimp only [pgLintRun]
-  generalize hq1 : (pgLintExact target disabled m q).1 = q1
+  generalize hq1 : (pgLintExact target disabled m extra q).1 = q1
   generalize hq2 : (applyLintPass target disabled m pgTopJoinElimPass q1).1 = q2
   generalize hq3 : (applyLintPass target disabled m pgTopEagerAggPass q2).1 = q3
   constructor
-  · exact applyTopUnion_observes hl target disabled m db q3
+  · split
+    · exact applyTopUnion_observes hl target disabled m db q3
+    · dsimp only
+      rw [pgLintCleanup_sound]
+      exact applyTopUnion_observes hl target disabled m db q3
   · have hExact : evalQuery db q1 = evalQuery db q := by
-      rw [← hq1]; exact pgLintExact_sound hDate hMax target disabled m db hv href hnn q
+      rw [← hq1]; exact pgLintExact_sound hDate hMax target disabled m extra db hv href hnn hck q
     obtain ⟨hp1, hf1⟩ := applyLintPass_preRows target disabled m db pgTopJoinElimPass q1
       (joinElimTop_preRows hv href q1)
     rw [hq2] at hp1 hf1
